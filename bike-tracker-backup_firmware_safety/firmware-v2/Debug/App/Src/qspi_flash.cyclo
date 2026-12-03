@@ -1,0 +1,17 @@
+../App/Src/qspi_flash.c:36:13:base_cmd	1
+../App/Src/qspi_flash.c:51:12:cmd_only	2
+../App/Src/qspi_flash.c:58:12:cmd_read	3
+../App/Src/qspi_flash.c:69:12:read_sr	1
+../App/Src/qspi_flash.c:71:12:wait_ready	4
+../App/Src/qspi_flash.c:82:12:write_enable	4
+../App/Src/qspi_flash.c:90:5:QF_ReadId	1
+../App/Src/qspi_flash.c:92:5:QF_Init	8
+../App/Src/qspi_flash.c:111:5:QF_IsReady	1
+../App/Src/qspi_flash.c:113:5:QF_Read	6
+../App/Src/qspi_flash.c:127:12:page_program	4
+../App/Src/qspi_flash.c:142:5:QF_Write	6
+../App/Src/qspi_flash.c:156:5:QF_EraseSector	5
+../App/Src/qspi_flash.c:170:5:QF_IsErased	5
+../App/Src/qspi_flash.c:182:5:QF_DeepPowerDown	1
+../App/Src/qspi_flash.c:188:5:QF_WakeUp	1
+../App/Src/qspi_flash.c:196:5:QF_SelfTest	7

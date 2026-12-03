@@ -46,6 +46,7 @@
 #include "power.h"
 #include "FreeRTOS.h"
 #include "task.h"
+#include "qspi_flash.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -67,6 +68,8 @@
 I2C_HandleTypeDef hi2c2;
 
 IWDG_HandleTypeDef hiwdg;
+
+QSPI_HandleTypeDef hqspi;
 
 RTC_HandleTypeDef hrtc;
 
@@ -103,6 +106,7 @@ static void MX_SPI1_Init(void);
 static void MX_RTC_Init(void);
 static void MX_IWDG_Init(void);
 static void MX_I2C2_Init(void);
+static void MX_QUADSPI_Init(void);
 void StartDefaultTask(void *argument);
 
 /* USER CODE BEGIN PFP */
@@ -175,6 +179,7 @@ int main(void)
   MX_RTC_Init();
   MX_IWDG_Init();
   MX_I2C2_Init();
+  MX_QUADSPI_Init();
   /* USER CODE BEGIN 2 */
     const char msg[] = "Bike Tracker v2: boot OK\r\n";
     App_Log("[OB] watchdog in Stop: %s\r\n",
@@ -187,6 +192,13 @@ int main(void)
 
     /* F3 step 2: mount the card + write/read TEST.TXT */
     HAL_Delay(500);
+    /* ---- Q1 : test de la flash QSPI ---- */
+    if (QF_Init() == QF_OK) {
+        App_Log("[QSPI] ready, 8 MB\r\n");
+        QF_SelfTest();
+    } else {
+        App_Log("[QSPI] init FAILED\r\n");
+    }
     /* mount the card, up to 3 tries (the card may still be busy after a reset) */
     for (int i = 0; i < 3; i++) {
       if (SDLOG_Init() == 0) { (void)SDLOG_SelfTest(); break; }
@@ -385,6 +397,39 @@ static void MX_IWDG_Init(void)
   /* USER CODE BEGIN IWDG_Init 2 */
 
   /* USER CODE END IWDG_Init 2 */
+
+}
+
+/**
+  * @brief QUADSPI Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_QUADSPI_Init(void)
+{
+
+  /* USER CODE BEGIN QUADSPI_Init 0 */
+
+  /* USER CODE END QUADSPI_Init 0 */
+
+  /* USER CODE BEGIN QUADSPI_Init 1 */
+
+  /* USER CODE END QUADSPI_Init 1 */
+  /* QUADSPI parameter configuration*/
+  hqspi.Instance = QUADSPI;
+  hqspi.Init.ClockPrescaler = 4;
+  hqspi.Init.FifoThreshold = 4;
+  hqspi.Init.SampleShifting = QSPI_SAMPLE_SHIFTING_HALFCYCLE;
+  hqspi.Init.FlashSize = 1;
+  hqspi.Init.ChipSelectHighTime = QSPI_CS_HIGH_TIME_1_CYCLE;
+  hqspi.Init.ClockMode = QSPI_CLOCK_MODE_0;
+  if (HAL_QSPI_Init(&hqspi) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN QUADSPI_Init 2 */
+
+  /* USER CODE END QUADSPI_Init 2 */
 
 }
 
@@ -635,13 +680,11 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_WritePin(BLE_RESET_GPIO_Port, BLE_RESET_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pins : PE2 PE3 PE4 PE5
-                           PE7 PE8 PE9 PE10
-                           PE11 PE12 PE13 PE14
-                           PE15 PE0 PE1 */
+                           PE7 PE8 PE9 PE0
+                           PE1 */
   GPIO_InitStruct.Pin = GPIO_PIN_2|GPIO_PIN_3|GPIO_PIN_4|GPIO_PIN_5
-                          |GPIO_PIN_7|GPIO_PIN_8|GPIO_PIN_9|GPIO_PIN_10
-                          |GPIO_PIN_11|GPIO_PIN_12|GPIO_PIN_13|GPIO_PIN_14
-                          |GPIO_PIN_15|GPIO_PIN_0|GPIO_PIN_1;
+                          |GPIO_PIN_7|GPIO_PIN_8|GPIO_PIN_9|GPIO_PIN_0
+                          |GPIO_PIN_1;
   GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);
