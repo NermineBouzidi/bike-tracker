@@ -3,6 +3,7 @@ import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart' hide Path;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../data/local/ride_db.dart';
+import '../widgets/map_tiles.dart';
 import '../widgets/trip_format.dart';
 
 // Same soft palette as the other screens
@@ -29,6 +30,9 @@ class _TripDetailScreenState extends State<TripDetailScreen> {
   @override
   void initState() {
     super.initState();
+    MapTiles.ensureLoaded().then((_) {
+      if (mounted) setState(() {});
+    });
     RideDb.instance.points(widget.trip.id).then((p) {
       if (mounted) setState(() => _points = p);
     });
@@ -241,10 +245,7 @@ class _RouteMap extends StatelessWidget {
         ),
       ),
       children: [
-        TileLayer(
-          urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-          userAgentPackageName: 'com.example.bike_tracker',
-        ),
+        MapTiles.layer(context, MapTiles.style.value),
         PolylineLayer(
           polylines: [
             Polyline(

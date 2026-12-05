@@ -2,8 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../data/api/api_exception.dart';
+import '../../data/ble/bike_connection.dart';
 import '../providers/auth_provider.dart';
+import '../widgets/map_tiles.dart';
 import '../widgets/soft_field.dart';
+import 'pair_device_screen.dart';
 import 'sign_in_screen.dart';
 
 // Same soft palette as the other screens
@@ -68,11 +71,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
   String _name = '';
   String _email = '';
 
-  // Bike (TODO: connect these to your BLE service / saved paired device)
-  String? _bikeName = 'BikeTracker';
-  String? _bikeAddress = 'B4:52:A9:1A:B0:85';
-  bool _connected = false;
-  bool _reconnecting = false;
+  final _bike = BikeConnection.instance;
 
   // Preferences (saved on the phone with shared_preferences)
   int _units = 0; // 0 = km/h, 1 = mph
@@ -86,6 +85,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
       vsync: this,
       duration: const Duration(milliseconds: 1400),
     )..forward();
+    _bike.init(); // safe to call again
     _loadProfile();
     _loadPrefs();
   }
@@ -135,7 +135,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
 
   Future<void> _setMapStyle(int v) async {
     setState(() => _mapStyle = v);
-    (await SharedPreferences.getInstance()).setInt('pref_map_style', v);
+    await MapTiles.setStyle(v); // the Map tab changes at once
   }
 
   Future<void> _setWifiOnly(bool v) async {
@@ -227,19 +227,25 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
 
   // ------------------------------------------------------------------- bike
 
-  // TODO: reconnect through your BLE service.
   Future<void> _reconnect() async {
-    setState(() => _reconnecting = true);
-    await Future.delayed(const Duration(milliseconds: 1200));
-    if (!mounted) return;
-    setState(() {
-      _reconnecting = false;
-      _connected = true;
-    });
+    if (_bike.problem != BikeProblem.none) {
+      await _bike.fixProblem(); // turn Bluetooth on / ask the permission
+    } else {
+      await _bike.connect();
+    }
   }
 
-  // TODO: open your BLE scan screen here, then save the chosen device.
-  void _pairAnother() => _toast('Open the scan screen here.');
+  Future<void> _pairAnother() async {
+    final paired = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(builder: (_) => const PairDeviceScreen()),
+    );
+    if (paired == true && mounted) _toast('Bike paired.');
+  }
+
+  Future<void> _resetDistance() async {
+    final ok = await _bike.resetDistance();
+    _toast(ok ? 'Distance reset on the bike.' : 'Connect your bike first.');
+  }
 
   Future<void> _forgetBike() async {
     final ok = await showDialog<bool>(
@@ -250,8 +256,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
         title: const Text('Forget this bike?',
             style: TextStyle(color: _ink, fontWeight: FontWeight.w800)),
         content: Text(
-          '${_bikeName ?? 'This bike'} will be unpaired from this phone. '
-          'Your saved rides stay on your account.',
+          '${_bike.bikeName ?? 'This bike'} will be unpaired from this phone. '
+          'Your saved trips stay on this phone.',
           style: const TextStyle(color: _muted),
         ),
         actions: [
@@ -270,12 +276,92 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
       ),
     );
     if (ok != true) return;
-    // TODO: disconnect and delete the saved device in your BLE service.
-    setState(() {
-      _bikeName = null;
-      _bikeAddress = null;
-      _connected = false;
-    });
+    await _bike.forget();
+  }
+
+  Widget _bikeSection() {
+    final c = _bike;
+    if (!c.hasBike) {
+      return _Section(
+        title: 'Bike',
+        children: [
+          const _Tile(
+            icon: Icons.pedal_bike,
+            title: 'No bike paired',
+            subtitle: 'Pair your tracker to see live data.',
+          ),
+          _Tile(
+            icon: Icons.add_link,
+            title: 'Pair a bike',
+            chevron: true,
+            onTap: _pairAnother,
+          ),
+        ],
+      );
+    }
+
+    final connected = c.link == BikeLink.connected;
+    final connecting = c.link == BikeLink.connecting;
+    final subtitle = switch (c.problem) {
+      BikeProblem.bluetoothOff => 'Bluetooth is off',
+      BikeProblem.permissionDenied ||
+      BikeProblem.permissionBlocked =>
+        'Bluetooth permission needed',
+      BikeProblem.unsupported => 'Bluetooth not available on this phone',
+      BikeProblem.none => connected
+          ? (c.gpsOk ? 'Connected · GPS OK' : 'Connected · searching GPS')
+          : connecting
+              ? 'Connecting...'
+              : (c.error ?? 'Disconnected'),
+    };
+
+    return _Section(
+      title: 'Bike',
+      children: [
+        _BikeBlock(
+          name: c.bikeName ?? 'My bike',
+          address: c.bikeId ?? '',
+          connected: connected,
+        ),
+        _Tile(
+          icon: Icons.bluetooth,
+          title: 'Connection',
+          subtitle: subtitle,
+          trailing: connected
+              ? null
+              : _PillButton(
+                  label: c.problem == BikeProblem.none ? 'Reconnect' : 'Fix',
+                  loading: connecting,
+                  onTap: connecting ? null : _reconnect,
+                ),
+        ),
+        if (connected && c.distanceM != null)
+          _Tile(
+            icon: Icons.restart_alt,
+            title: 'Reset trip distance',
+            subtitle: 'Sets the distance counter on the bike to zero.',
+            onTap: _resetDistance,
+          ),
+        const _Tile(
+          icon: Icons.memory,
+          title: 'Firmware',
+          // The board has no version characteristic yet.
+          subtitle: 'Not available yet',
+        ),
+        _Tile(
+          icon: Icons.add_link,
+          title: 'Pair another bike',
+          chevron: true,
+          onTap: _pairAnother,
+        ),
+        _Tile(
+          icon: Icons.link_off,
+          title: 'Forget bike',
+          danger: true,
+          onTap: _forgetBike,
+        ),
+      ],
+    );
   }
 
   // ------------------------------------------------------------------ about
@@ -386,58 +472,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
               // ------------------------------------------------------- Bike
               _Reveal(
                 animation: _step(0.2, 0.65),
-                child: _Section(
-                  title: 'Bike',
-                  children: _bikeName == null
-                      ? [
-                          const _Tile(
-                            icon: Icons.pedal_bike,
-                            title: 'No bike paired',
-                            subtitle: 'Pair your tracker to see live data.',
-                          ),
-                          _Tile(
-                            icon: Icons.add_link,
-                            title: 'Pair a bike',
-                            chevron: true,
-                            onTap: _pairAnother,
-                          ),
-                        ]
-                      : [
-                          _BikeBlock(
-                            name: _bikeName!,
-                            address: _bikeAddress ?? '',
-                            connected: _connected,
-                          ),
-                          _Tile(
-                            icon: Icons.bluetooth,
-                            title: 'Connection',
-                            subtitle: _connected ? 'Connected' : 'Disconnected',
-                            trailing: _PillButton(
-                              label: 'Reconnect',
-                              loading: _reconnecting,
-                              onTap: _reconnecting ? null : _reconnect,
-                            ),
-                          ),
-                          const _Tile(
-                            icon: Icons.memory,
-                            title: 'Firmware',
-                            // TODO: read it from the bike once a firmware
-                            // characteristic exists.
-                            subtitle: 'Not available yet',
-                          ),
-                          _Tile(
-                            icon: Icons.add_link,
-                            title: 'Pair another bike',
-                            chevron: true,
-                            onTap: _pairAnother,
-                          ),
-                          _Tile(
-                            icon: Icons.link_off,
-                            title: 'Forget bike',
-                            danger: true,
-                            onTap: _forgetBike,
-                          ),
-                        ],
+                child: ListenableBuilder(
+                  listenable: _bike,
+                  builder: (context, _) => _bikeSection(),
                 ),
               ),
               const SizedBox(height: 22),
@@ -516,17 +553,41 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
   }
 }
 
-// TODO: replace these placeholders with your real texts (or open a web page).
+// Draft texts written for this app: have them checked before a public release.
 const String _privacyText =
-    'Replace this text with your privacy policy.\n\n'
-    'Explain which data the app collects (account details, GPS rides sent by '
-    'your bike), why it is collected, where it is stored and how a user can '
-    'delete it (Settings > Delete account).';
+    'Last updated: December 2026\n\n'
+    'What we collect\n'
+    'Your account details (name, email and a password that is stored only as a '
+    'hash) and the rides recorded by your bike: time, GPS position and speed.\n\n'
+    'Where your data is kept\n'
+    'Your rides are saved on your phone. Your account is kept on our server. '
+    'The app only uses Bluetooth to talk to your tracker; it does not use the '
+    'location of your phone.\n\n'
+    'Maps\n'
+    'To draw the map, the app downloads map tiles from OpenStreetMap, CARTO and '
+    'Esri. These services can see your IP address and the area you look at, '
+    'but not your account.\n\n'
+    'Your choices\n'
+    'You can forget your bike at any time (Settings > Forget bike), delete a '
+    'trip from its page, and delete your account with all its data '
+    '(Settings > Delete account).\n\n'
+    'We do not sell your data.';
 
 const String _termsText =
-    'Replace this text with your terms of use.\n\n'
-    'The sign up checkbox "I agree to the Terms and the Privacy Policy" '
-    'should open these two pages.';
+    'Last updated: December 2026\n\n'
+    'Using the app\n'
+    'Bike Tracker shows the position and speed sent by your tracker and keeps '
+    'a history of your trips. You are responsible for the account you create '
+    'and for keeping your password secret.\n\n'
+    'Accuracy\n'
+    'GPS positions and speeds can be wrong or delayed (weak signal, buildings, '
+    'a sleeping tracker). Do not rely on the app for safety-critical '
+    'decisions, and ride safely.\n\n'
+    'Your account\n'
+    'You can delete your account at any time. We may suspend accounts that '
+    'abuse the service.\n\n'
+    'Changes\n'
+    'These terms may change; the date above shows the latest version.';
 
 // ===========================================================================
 // Bottom sheets

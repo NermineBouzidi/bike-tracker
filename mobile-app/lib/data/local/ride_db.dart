@@ -3,6 +3,8 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:sqflite/sqflite.dart';
 
+enum _Added { duplicate, point, newTrip }
+
 /// One trip = points grouped together until a gap of more than 5 minutes.
 class Trip {
   const Trip({
@@ -112,48 +114,64 @@ class RideDb {
   }) async {
     if (ts < 1600000000) return; // the board clock was not set yet
     final db = await _open();
+    var newTrip = false;
+    await db.transaction((txn) async {
+      newTrip = await _insertPoint(txn, ts, lat, lng, speedKmh) == _Added.newTrip;
+    });
+    _sinceBump++;
+    if (newTrip || _sinceBump >= 10) {
+      _sinceBump = 0;
+      revision.value++;
+    }
+  }
+
+  /// Saves many records in ONE transaction (history download: thousands of
+  /// points). Returns how many were really new (duplicates are skipped).
+  Future<int> addPoints(
+      List<({int ts, double lat, double lng, double speedKmh})> list) async {
+    if (list.isEmpty) return 0;
+    final db = await _open();
+    var added = 0;
+    await db.transaction((txn) async {
+      for (final p in list) {
+        if (p.ts < 1600000000) continue;
+        final r = await _insertPoint(txn, p.ts, p.lat, p.lng, p.speedKmh);
+        if (r != _Added.duplicate) added++;
+      }
+    });
+    revision.value++;
+    return added;
+  }
+
+  Future<_Added> _insertPoint(DatabaseExecutor txn, int ts, double lat,
+      double lng, double speedKmh) async {
     final latE6 = (lat * 1e6).round();
     final lngE6 = (lng * 1e6).round();
     final dk = (speedKmh * 10).round();
-    var newTrip = false;
 
-    await db.transaction((txn) async {
-      final dup = await txn.query('points',
-          columns: ['ts'], where: 'ts = ?', whereArgs: [ts], limit: 1);
-      if (dup.isNotEmpty) return;
+    final dup = await txn.query('points',
+        columns: ['ts'], where: 'ts = ?', whereArgs: [ts], limit: 1);
+    if (dup.isNotEmpty) return _Added.duplicate;
 
-      // The trip this point belongs to: it starts or ends within 5 minutes.
-      final rows = await txn.query(
-        'trips',
-        where: 'start_ts - ? <= ? AND end_ts + ? >= ?',
-        whereArgs: [tripGapSeconds, ts, tripGapSeconds, ts],
-        orderBy: 'end_ts DESC',
-        limit: 1,
-      );
+    // The trip this point belongs to: it starts or ends within 5 minutes.
+    final rows = await txn.query(
+      'trips',
+      where: 'start_ts - ? <= ? AND end_ts + ? >= ?',
+      whereArgs: [tripGapSeconds, ts, tripGapSeconds, ts],
+      orderBy: 'end_ts DESC',
+      limit: 1,
+    );
 
-      if (rows.isEmpty) {
-        final id = await txn.insert('trips', {
-          'start_ts': ts,
-          'end_ts': ts,
-          'distance_m': 0.0,
-          'max_dkmh': dk,
-          'count': 1,
-          'last_lat': latE6,
-          'last_lng': lngE6,
-        });
-        await txn.insert('points', {
-          'ts': ts,
-          'trip_id': id,
-          'lat_e6': latE6,
-          'lng_e6': lngE6,
-          'speed_dkmh': dk,
-        });
-        newTrip = true;
-        return;
-      }
-
-      final t = rows.first;
-      final id = t['id'] as int;
+    if (rows.isEmpty) {
+      final id = await txn.insert('trips', {
+        'start_ts': ts,
+        'end_ts': ts,
+        'distance_m': 0.0,
+        'max_dkmh': dk,
+        'count': 1,
+        'last_lat': latE6,
+        'last_lng': lngE6,
+      });
       await txn.insert('points', {
         'ts': ts,
         'trip_id': id,
@@ -161,35 +179,41 @@ class RideDb {
         'lng_e6': lngE6,
         'speed_dkmh': dk,
       });
+      return _Added.newTrip;
+    }
 
-      if (ts > (t['end_ts'] as int)) {
-        // Normal live case: append to the end of the trip.
-        final step = _step(t['last_lat'] as int, t['last_lng'] as int, latE6,
-            lngE6, dk);
-        await txn.update(
-          'trips',
-          {
-            'end_ts': ts,
-            'distance_m': (t['distance_m'] as num).toDouble() + step,
-            'max_dkmh': math.max(t['max_dkmh'] as int, dk),
-            'count': (t['count'] as int) + 1,
-            'last_lat': latE6,
-            'last_lng': lngE6,
-          },
-          where: 'id = ?',
-          whereArgs: [id],
-        );
-      } else {
-        // Older point (history download): recompute the whole trip.
-        await _recompute(txn, id);
-      }
+    final t = rows.first;
+    final id = t['id'] as int;
+    await txn.insert('points', {
+      'ts': ts,
+      'trip_id': id,
+      'lat_e6': latE6,
+      'lng_e6': lngE6,
+      'speed_dkmh': dk,
     });
 
-    _sinceBump++;
-    if (newTrip || _sinceBump >= 10) {
-      _sinceBump = 0;
-      revision.value++;
+    if (ts > (t['end_ts'] as int)) {
+      // Normal case: append to the end of the trip.
+      final step =
+          _step(t['last_lat'] as int, t['last_lng'] as int, latE6, lngE6, dk);
+      await txn.update(
+        'trips',
+        {
+          'end_ts': ts,
+          'distance_m': (t['distance_m'] as num).toDouble() + step,
+          'max_dkmh': math.max(t['max_dkmh'] as int, dk),
+          'count': (t['count'] as int) + 1,
+          'last_lat': latE6,
+          'last_lng': lngE6,
+        },
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+    } else {
+      // Older point (history download): recompute the whole trip.
+      await _recompute(txn, id);
     }
+    return _Added.point;
   }
 
   Future<void> _recompute(DatabaseExecutor txn, int tripId) async {

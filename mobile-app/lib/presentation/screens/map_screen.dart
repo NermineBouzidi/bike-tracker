@@ -1,14 +1,21 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
-import 'package:geolocator/geolocator.dart';
-import 'package:latlong2/latlong.dart';
+import 'package:latlong2/latlong.dart' hide Path;
+import 'package:shared_preferences/shared_preferences.dart';
+import '../../data/ble/bike_connection.dart';
+import '../widgets/map_tiles.dart';
+import 'pair_device_screen.dart';
 
-import '../widgets/bike_ui.dart';
+// Same soft palette as the other screens
+const Color _ink = Color(0xFF1E2B1C);
+const Color _muted = Color(0xFF6F7D6A);
+const Color _sage = Color(0xFFBFD4AC);
+const Color _accent = Color(0xFFB6E35C);
+const Color _ok = Color(0xFF3FA34D);
+const Color _warn = Color(0xFFE0A31A);
 
-const Color _lime = Color(0xFFB4FF39);
-
+/// Shows where the BIKE is (GPS of the tracker, received over Bluetooth),
+/// not where the phone is.
 class MapScreen extends StatefulWidget {
   const MapScreen({super.key});
 
@@ -16,693 +23,455 @@ class MapScreen extends StatefulWidget {
   State<MapScreen> createState() => _MapScreenState();
 }
 
-class _MapScreenState extends State<MapScreen> {
-  final MapController _mapController = MapController();
+class _MapScreenState extends State<MapScreen>
+    with SingleTickerProviderStateMixin {
+  final _conn = BikeConnection.instance;
+  final _map = MapController();
 
-  StreamSubscription<Position>? _positionSubscription;
+  static const _fallback = LatLng(36.8065, 10.1815); // only until a record arrives
+  static const _maxTrail = 600;
 
-  // Tunis is only the initial map center.
-  // It is NOT displayed as the phone's real GPS position.
-  static const LatLng _initialCenter = LatLng(36.8065, 10.1815);
-
-  LatLng? _currentPosition;
-
-  double _speed = 0;
-  double? _accuracy;
-
+  late final AnimationController _pulse;
+  final List<LatLng> _trail = [];
+  DateTime? _lastRecord;
+  bool _ready = false;
   bool _follow = true;
-  bool _mapReady = false;
-  bool _locationLoading = true;
-  String _locationStatus = 'Getting phone location...';
+  bool _mph = false;
 
   @override
   void initState() {
     super.initState();
-    _startLocationTracking();
+    _pulse = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1800),
+    )..repeat();
+    SharedPreferences.getInstance().then((p) {
+      if (mounted) setState(() => _mph = p.getInt('pref_units') == 1);
+    });
+    MapTiles.ensureLoaded();
+    MapTiles.style.addListener(_onStyle);
+    _conn.addListener(_onBike);
+    _onBike(); // the bike may already have sent a position
   }
 
   @override
   void dispose() {
-    _positionSubscription?.cancel();
-    _mapController.dispose();
+    MapTiles.style.removeListener(_onStyle);
+    _conn.removeListener(_onBike);
+    _pulse.dispose();
+    _map.dispose();
     super.dispose();
   }
 
-  // ------------------------------------------------------------
-  // PHONE GPS
-  // ------------------------------------------------------------
-
-  Future<void> _startLocationTracking() async {
-    try {
-      final serviceEnabled =
-          await Geolocator.isLocationServiceEnabled();
-
-      if (!serviceEnabled) {
-        _setLocationError('Location services are disabled');
-        return;
-      }
-
-      LocationPermission permission =
-          await Geolocator.checkPermission();
-
-      if (permission == LocationPermission.denied) {
-        permission = await Geolocator.requestPermission();
-      }
-
-      if (permission == LocationPermission.denied) {
-        _setLocationError('Location permission denied');
-        return;
-      }
-
-      if (permission == LocationPermission.deniedForever) {
-        _setLocationError(
-          'Location permission permanently denied. Enable it in Settings.',
-        );
-        return;
-      }
-
-      // Get the current position first.
-      final position = await Geolocator.getCurrentPosition(
-        locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.high,
-        ),
-      );
-
-      _updatePosition(position);
-
-      // Continue receiving GPS updates.
-      const locationSettings = LocationSettings(
-        accuracy: LocationAccuracy.high,
-        distanceFilter: 5,
-      );
-
-      _positionSubscription =
-          Geolocator.getPositionStream(
-        locationSettings: locationSettings,
-      ).listen(
-        _updatePosition,
-        onError: (error) {
-          _setLocationError('GPS error: $error');
-        },
-      );
-    } catch (e) {
-      _setLocationError('Unable to get location');
-      debugPrint('LOCATION ERROR: $e');
-    }
+  void _onStyle() {
+    if (mounted) setState(() {});
   }
 
-  void _updatePosition(Position position) {
-    if (!mounted) return;
-
-    final newPosition = LatLng(
-      position.latitude,
-      position.longitude,
-    );
-
-    setState(() {
-      _currentPosition = newPosition;
-      _speed = position.speed >= 0
-          ? position.speed * 3.6
-          : 0;
-      _accuracy = position.accuracy;
-      _locationLoading = false;
-      _locationStatus = 'Phone GPS active';
-    });
-
-    // Move the map when follow mode is enabled.
-    if (_follow && _mapReady) {
-      _mapController.move(newPosition, 16);
-    }
-  }
-
-  void _setLocationError(String message) {
-    if (!mounted) return;
-
-    setState(() {
-      _locationLoading = false;
-      _locationStatus = message;
-    });
-
-    debugPrint('LOCATION ERROR: $message');
-  }
-
-  void _recenterMap() {
-    if (_currentPosition == null || !_mapReady) {
+  void _onBike() {
+    final r = _conn.last;
+    if (r == null) {
+      _trail.clear(); // bike forgotten
+      _lastRecord = null;
       return;
     }
+    if (_lastRecord == r.time) return;
+    _lastRecord = r.time;
 
-    setState(() {
-      _follow = true;
-    });
-
-    _mapController.move(_currentPosition!, 16);
-  }
-
-  void _toggleFollow() {
-    if (_follow) {
-      setState(() {
-        _follow = false;
-      });
-    } else {
-      _recenterMap();
+    final p = LatLng(r.lat, r.lng);
+    if (_trail.isEmpty || _trail.last != p) {
+      _trail.add(p);
+      if (_trail.length > _maxTrail) _trail.removeAt(0);
     }
+    if (_follow && _ready) _map.move(p, _map.camera.zoom);
   }
 
-  String _formatLatitude(double latitude) {
-    final direction = latitude >= 0 ? 'N' : 'S';
-    return '${latitude.abs().toStringAsFixed(5)}° $direction';
+  void _recenter() {
+    final r = _conn.last;
+    if (r == null || !_ready) return;
+    setState(() => _follow = true);
+    _map.move(LatLng(r.lat, r.lng), 17);
   }
 
-  String _formatLongitude(double longitude) {
-    final direction = longitude >= 0 ? 'E' : 'W';
-    return '${longitude.abs().toStringAsFixed(5)}° $direction';
+  void _zoom(double delta) {
+    if (!_ready) return;
+    _map.move(_map.camera.center, (_map.camera.zoom + delta).clamp(3.0, 18.0));
   }
 
-  // ------------------------------------------------------------
-  // UI
-  // ------------------------------------------------------------
+  static String _two(int n) => n.toString().padLeft(2, '0');
+  static String _clock(DateTime t) =>
+      '${_two(t.hour)}:${_two(t.minute)}:${_two(t.second)}';
+  static String _ago(DateTime t) {
+    final s = DateTime.now().difference(t).inSeconds;
+    if (s < 2) return 'just now';
+    if (s < 60) return '${s}s ago';
+    return '${s ~/ 60} min ago';
+  }
+
+  static String _lat(double v) =>
+      '${v.abs().toStringAsFixed(5)}° ${v >= 0 ? 'N' : 'S'}';
+  static String _lng(double v) =>
+      '${v.abs().toStringAsFixed(5)}° ${v >= 0 ? 'E' : 'W'}';
+
+  // ------------------------------------------------------------------ build
 
   @override
   Widget build(BuildContext context) {
-    final mapCenter = _currentPosition ?? _initialCenter;
+    return ListenableBuilder(
+      listenable: _conn,
+      builder: (context, _) {
+        final r = _conn.last;
+        final pos = r == null ? null : LatLng(r.lat, r.lng);
 
-    return Stack(
-      children: [
-        // REAL OPENSTREETMAP MAP
-        Positioned.fill(
-          child: FlutterMap(
-            mapController: _mapController,
-            options: MapOptions(
-              initialCenter: mapCenter,
-              initialZoom: 14,
-              onMapReady: () {
-                _mapReady = true;
-
-                if (_follow && _currentPosition != null) {
-                  _mapController.move(_currentPosition!, 16);
-                }
-              },
-            ),
-            children: [
-              TileLayer(
-                urlTemplate:
-                    'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-                userAgentPackageName: 'com.example.bike_tracker',
-              ),
-
-              // Display a marker only after receiving a real GPS fix.
-              if (_currentPosition != null)
-                MarkerLayer(
-                  markers: [
-                    Marker(
-                      point: _currentPosition!,
-                      width: 64,
-                      height: 64,
-                      child: _buildLocationMarker(),
-                    ),
-                  ],
+        return Stack(
+          children: [
+            Positioned.fill(
+              child: FlutterMap(
+                mapController: _map,
+                options: MapOptions(
+                  initialCenter: pos ?? _fallback,
+                  initialZoom: pos == null ? 5 : 17,
+                  minZoom: 3,
+                  maxZoom: 18,
+                  onMapReady: () {
+                    _ready = true;
+                    final p = _conn.last;
+                    if (p != null) _map.move(LatLng(p.lat, p.lng), 17);
+                  },
+                  // Dragging the map stops the follow mode.
+                  onPositionChanged: (camera, hasGesture) {
+                    if (hasGesture && _follow) setState(() => _follow = false);
+                  },
                 ),
-
-              RichAttributionWidget(
-                attributions: [
-                  TextSourceAttribution(
-                    'OpenStreetMap contributors',
-                    onTap: () {},
+                children: [
+                  MapTiles.layer(context, MapTiles.style.value),
+                  if (_trail.length >= 2)
+                    PolylineLayer(
+                      polylines: [
+                        Polyline(
+                          points: List.of(_trail),
+                          strokeWidth: 4,
+                          color: _ink,
+                          borderStrokeWidth: 3,
+                          borderColor: _accent,
+                        ),
+                      ],
+                    ),
+                  if (pos != null)
+                    MarkerLayer(
+                      markers: [
+                        Marker(
+                          point: pos,
+                          width: 70,
+                          height: 70,
+                          child: _BikeMarker(pulse: _pulse, live: _conn.gpsOk),
+                        ),
+                      ],
+                    ),
+                  RichAttributionWidget(
+                    alignment: AttributionAlignment.bottomLeft,
+                    attributions: MapTiles.attribution(MapTiles.style.value),
                   ),
                 ],
               ),
-            ],
-          ),
-        ),
+            ),
 
-        // TOP HEADER
-        SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Row(
-                  children: [
-                    Image.asset(
-                      'assets/images/logo.jpg',
-                      height: 36,
-                      errorBuilder: (_, __, ___) => const Icon(
-                        Icons.pedal_bike,
-                        color: _lime,
-                        size: 32,
-                      ),
-                    ),
-                    const Spacer(),
-                    const BTChip(
-                      '',
-                      icon: Icons.bluetooth,
-                      dot: true,
-                    ),
-                    const SizedBox(width: 8),
-                    const BTChip(
-                      '94%',
-                      icon: Icons.battery_5_bar,
-                    ),
-                    const SizedBox(width: 8),
-                    const CircleAvatar(
-                      radius: 16,
-                      backgroundColor: _lime,
-                      child: Icon(
-                        Icons.person,
-                        size: 18,
-                        color: BT.onGreen,
-                      ),
-                    ),
-                  ],
-                ),
-
-                const SizedBox(height: 10),
-
-                Row(
+            // Header
+            SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
+                child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 16, vertical: 10),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.92),
+                        borderRadius: BorderRadius.circular(22),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
                         children: [
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 8,
-                            ),
-                            decoration: BoxDecoration(
-                              color: BT.bg.withAlpha(230),
-                              borderRadius: BorderRadius.circular(10),
-                              border: Border.all(color: BT.border),
-                            ),
-                            child: BTMono(
-                              _locationLoading
-                                  ? 'WAITING FOR GPS'
-                                  : _currentPosition != null
-                                      ? 'PHONE GPS ACTIVE'
-                                      : 'GPS UNAVAILABLE',
-                              color: _currentPosition != null
-                                  ? _lime
-                                  : BT.muted,
-                              size: 10.5,
+                          const Text(
+                            'Map',
+                            style: TextStyle(
+                              color: _ink,
+                              fontSize: 17,
+                              fontWeight: FontWeight.w700,
                             ),
                           ),
-                          const SizedBox(height: 8),
-                          BTMono(
-                            _locationStatus.toUpperCase(),
-                            color: BT.text,
-                            size: 9,
-                          ),
+                          if (_conn.bikeName != null) ...[
+                            const SizedBox(width: 8),
+                            Container(width: 1, height: 14, color: _sage),
+                            const SizedBox(width: 8),
+                            ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 130),
+                              child: Text(
+                                _conn.bikeName!,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    color: _muted, fontSize: 13.5),
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                     ),
-
+                    const Spacer(),
                     Column(
                       children: [
-                        _mapBtn(
-                          Icons.my_location,
-                          active: _follow,
-                          onTap: _toggleFollow,
+                        _MapButton(
+                          icon: Icons.my_location,
+                          active: _follow && pos != null,
+                          onTap: _recenter,
                         ),
                         const SizedBox(height: 10),
-                        _mapBtn(
-                          Icons.add,
-                          onTap: () {
-                            if (_mapReady) {
-                              _mapController.move(
-                                mapCenter,
-                                (_mapController.camera.zoom + 1)
-                                    .clamp(2.0, 18.0),
-                              );
-                            }
-                          },
+                        _MapButton(
+                          icon: Icons.layers_outlined,
+                          onTap: () => MapTiles.setStyle(
+                              (MapTiles.style.value + 1) % MapTiles.names.length),
                         ),
                         const SizedBox(height: 10),
-                        _mapBtn(
-                          Icons.remove,
-                          onTap: () {
-                            if (_mapReady) {
-                              _mapController.move(
-                                mapCenter,
-                                (_mapController.camera.zoom - 1)
-                                    .clamp(2.0, 18.0),
-                              );
-                            }
-                          },
-                        ),
+                        _MapButton(icon: Icons.add, onTap: () => _zoom(1)),
+                        const SizedBox(height: 10),
+                        _MapButton(icon: Icons.remove, onTap: () => _zoom(-1)),
                       ],
                     ),
                   ],
                 ),
-              ],
-            ),
-          ),
-        ),
-
-        // BOTTOM INFORMATION PANEL
-        Align(
-          alignment: Alignment.bottomCenter,
-          child: Container(
-            width: double.infinity,
-            padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
-            decoration: const BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.vertical(
-                top: Radius.circular(26),
-              ),
-              border: Border(
-                top: BorderSide(color: BT.border),
               ),
             ),
-            child: SafeArea(
-              top: false,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Center(
-                    child: Container(
-                      width: 36,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: BT.border,
-                        borderRadius: BorderRadius.circular(2),
-                      ),
-                    ),
-                  ),
 
-                  const SizedBox(height: 14),
+            // Bottom card
+            Positioned(
+              left: 16,
+              right: 16,
+              bottom: 16,
+              child: _InfoCard(
+                conn: _conn,
+                mph: _mph,
+                lat: r == null ? null : _lat(r.lat),
+                lng: r == null ? null : _lng(r.lng),
+                updated: _conn.lastArrival == null
+                    ? null
+                    : '${_clock(_conn.lastArrival!)} · ${_ago(_conn.lastArrival!)}',
+                onPair: () => Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => const PairDeviceScreen()),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
 
-                  Row(
-                    children: [
-                      Container(
-                        width: 9,
-                        height: 9,
-                        decoration: const BoxDecoration(
-                          color: _lime,
-                          shape: BoxShape.circle,
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      const Expanded(
-                        child: Text(
-                          'BikeTrack Pro',
-                          style: TextStyle(
-                            color: BT.text,
-                            fontSize: 20,
-                            fontWeight: FontWeight.w800,
-                          ),
-                        ),
-                      ),
-                      const BTChip(
-                        'PHONE GPS',
-                        icon: Icons.gps_fixed,
-                      ),
-                    ],
-                  ),
+// ===========================================================================
+// Pieces
+// ===========================================================================
 
-                  const SizedBox(height: 4),
+class _BikeMarker extends StatelessWidget {
+  const _BikeMarker({required this.pulse, required this.live});
+  final Animation<double> pulse;
+  final bool live;
 
-                  BTMono(
-                    _currentPosition == null
-                        ? 'WAITING FOR LOCATION'
-                        : 'LIVE PHONE LOCATION',
-                    color: BT.muted,
-                    size: 10,
-                  ),
-
-                  const SizedBox(height: 14),
-
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      // LOCATION TILE
-                      Expanded(
-                        child: _tile(
-                          'LOCATION',
-                          Icons.explore_outlined,
-                          BT.muted,
-                          child: Column(
-                            crossAxisAlignment:
-                                CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                _currentPosition == null
-                                    ? '--'
-                                    : _formatLatitude(
-                                        _currentPosition!.latitude,
-                                      ),
-                                style: const TextStyle(
-                                  color: BT.text,
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w800,
-                                ),
-                              ),
-                              const SizedBox(height: 4),
-                              Text(
-                                _currentPosition == null
-                                    ? '--'
-                                    : _formatLongitude(
-                                        _currentPosition!.longitude,
-                                      ),
-                                style: const TextStyle(
-                                  fontFamily: kMono,
-                                  color: BT.text,
-                                  fontSize: 10,
-                                ),
-                              ),
-                              const SizedBox(height: 6),
-                              Text(
-                                _currentPosition == null
-                                    ? 'No GPS fix'
-                                    : '±${_accuracy?.toStringAsFixed(0) ?? '--'} m accuracy',
-                                style: const TextStyle(
-                                  color: BT.muted,
-                                  fontSize: 9,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-
-                      const SizedBox(width: 8),
-
-                      // SPEED TILE
-                      Expanded(
-                        child: _tile(
-                          'PHONE SPEED',
-                          Icons.speed,
-                          _lime,
-                          highlight: true,
-                          child: Column(
-                            crossAxisAlignment:
-                                CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                crossAxisAlignment:
-                                    CrossAxisAlignment.end,
-                                children: [
-                                  Text(
-                                    _speed.toStringAsFixed(1),
-                                    style: const TextStyle(
-                                      color: BT.text,
-                                      fontSize: 25,
-                                      fontWeight: FontWeight.w900,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 3),
-                                  const Padding(
-                                    padding: EdgeInsets.only(bottom: 4),
-                                    child: BTMono(
-                                      'km/h',
-                                      size: 10,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 4),
-                              const Text(
-                                'From phone GPS',
-                                style: TextStyle(
-                                  color: BT.muted,
-                                  fontSize: 9,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-
-                      const SizedBox(width: 8),
-
-                      // GPS STATUS TILE
-                      Expanded(
-                        child: _tile(
-                          'GPS STATUS',
-                          Icons.satellite_alt,
-                          BT.blue,
-                          child: Column(
-                            crossAxisAlignment:
-                                CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                _currentPosition != null
-                                    ? 'Active'
-                                    : 'Waiting',
-                                style: const TextStyle(
-                                  color: BT.text,
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.w800,
-                                ),
-                              ),
-                              Text(
-                                _follow ? 'Following' : 'Paused',
-                                style: const TextStyle(
-                                  color: BT.blue,
-                                  fontSize: 10,
-                                ),
-                              ),
-                              const SizedBox(height: 6),
-                              Text(
-                                _currentPosition != null
-                                    ? 'GPS received'
-                                    : 'No position yet',
-                                style: const TextStyle(
-                                  color: BT.muted,
-                                  fontSize: 9,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: pulse,
+      builder: (_, __) {
+        final t = live ? pulse.value : 0.0;
+        return Stack(
+          alignment: Alignment.center,
+          children: [
+            Container(
+              width: 36 + 34 * t,
+              height: 36 + 34 * t,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: _accent.withValues(alpha: live ? 0.5 * (1 - t) : 0.25),
+              ),
+            ),
+            Container(
+              width: 38,
+              height: 38,
+              decoration: BoxDecoration(
+                color: _ink,
+                shape: BoxShape.circle,
+                border: Border.all(color: _accent, width: 2.5),
+                boxShadow: const [
+                  BoxShadow(color: Colors.black26, blurRadius: 8),
                 ],
               ),
+              child: const Icon(Icons.pedal_bike, color: _accent, size: 20),
             ),
-          ),
-        ),
-      ],
+          ],
+        );
+      },
     );
   }
+}
 
-  // ------------------------------------------------------------
-  // PHONE LOCATION MARKER
-  // ------------------------------------------------------------
+class _MapButton extends StatelessWidget {
+  const _MapButton({required this.icon, required this.onTap, this.active = false});
+  final IconData icon;
+  final VoidCallback onTap;
+  final bool active;
 
-  Widget _buildLocationMarker() {
-    return Stack(
-      alignment: Alignment.center,
-      children: [
-        Container(
-          width: 54,
-          height: 54,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            color: _lime.withAlpha(65),
-          ),
-        ),
-        Container(
-          width: 28,
-          height: 28,
-          decoration: BoxDecoration(
-            color: Colors.white,
-            shape: BoxShape.circle,
-            border: Border.all(
-              color: Colors.blue,
-              width: 3,
-            ),
-            boxShadow: const [
-              BoxShadow(
-                color: Colors.black26,
-                blurRadius: 6,
-              ),
-            ],
-          ),
-          child: const Icon(
-            Icons.person,
-            color: Colors.blue,
-            size: 16,
-          ),
-        ),
-      ],
-    );
-  }
-
-  // ------------------------------------------------------------
-  // REUSABLE UI WIDGETS
-  // ------------------------------------------------------------
-
-  Widget _mapBtn(
-    IconData icon, {
-    bool active = false,
-    required VoidCallback onTap,
-  }) {
+  @override
+  Widget build(BuildContext context) {
     return Material(
-      color: BT.bg.withAlpha(230),
-      shape: CircleBorder(
-        side: BorderSide(
-          color: active ? _lime.withAlpha(120) : BT.border,
-        ),
-      ),
+      color: active ? _ink : Colors.white.withValues(alpha: 0.92),
+      shape: const CircleBorder(),
+      elevation: 2,
+      shadowColor: Colors.black26,
       child: InkWell(
         customBorder: const CircleBorder(),
         onTap: onTap,
         child: SizedBox(
           width: 44,
           height: 44,
-          child: Icon(
-            icon,
-            color: active ? _lime : BT.text,
-            size: 20,
-          ),
+          child: Icon(icon, size: 20, color: active ? _accent : _ink),
         ),
       ),
     );
   }
+}
 
-  Widget _tile(
-    String label,
-    IconData icon,
-    Color iconColor, {
-    required Widget child,
-    bool highlight = false,
-  }) {
+class _InfoCard extends StatelessWidget {
+  const _InfoCard({
+    required this.conn,
+    required this.mph,
+    required this.lat,
+    required this.lng,
+    required this.updated,
+    required this.onPair,
+  });
+
+  final BikeConnection conn;
+  final bool mph;
+  final String? lat;
+  final String? lng;
+  final String? updated;
+  final VoidCallback onPair;
+
+  @override
+  Widget build(BuildContext context) {
+    final r = conn.last;
+    final live = conn.gpsOk;
+
+    final String title;
+    final Color dot;
+    if (!conn.hasBike) {
+      title = 'No bike paired';
+      dot = _muted;
+    } else if (r == null) {
+      title = conn.link == BikeLink.connected
+          ? 'Waiting for GPS'
+          : 'Waiting for the bike';
+      dot = _warn;
+    } else if (live) {
+      title = 'Live position';
+      dot = _ok;
+    } else {
+      title = 'Last known position';
+      dot = _warn;
+    }
+
+    final speed = r == null ? null : (mph ? r.speedKmh * 0.621371 : r.speedKmh);
+
     return Container(
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.all(18),
       decoration: BoxDecoration(
-        color: highlight ? _lime.withAlpha(40) : BT.panel,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: highlight ? _lime.withAlpha(60) : BT.border,
-        ),
+        color: Colors.white.withValues(alpha: 0.95),
+        borderRadius: BorderRadius.circular(28),
+        boxShadow: const [BoxShadow(color: Colors.black12, blurRadius: 16)],
       ),
       child: Column(
+        mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
+              Container(
+                width: 9,
+                height: 9,
+                decoration: BoxDecoration(color: dot, shape: BoxShape.circle),
+              ),
+              const SizedBox(width: 8),
               Expanded(
-                child: BTMono(
-                  label,
-                  size: 9,
-                  color: highlight ? _lime : BT.muted,
+                child: Text(
+                  title,
+                  style: const TextStyle(
+                    color: _ink,
+                    fontSize: 16.5,
+                    fontWeight: FontWeight.w800,
+                  ),
                 ),
               ),
-              Icon(
-                icon,
-                size: 15,
-                color: iconColor,
-              ),
+              if (speed != null)
+                Text(
+                  '${speed.toStringAsFixed(1)} ${mph ? 'mph' : 'km/h'}',
+                  style: const TextStyle(
+                    color: _ink,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
             ],
           ),
-          const SizedBox(height: 10),
-          child,
+          const SizedBox(height: 14),
+          if (!conn.hasBike)
+            FilledButton(
+              onPressed: onPair,
+              style: FilledButton.styleFrom(
+                backgroundColor: _ink,
+                foregroundColor: _accent,
+                minimumSize: const Size.fromHeight(50),
+                shape: const StadiumBorder(),
+              ),
+              child: const Text('Pair bike'),
+            )
+          else
+            Row(
+              children: [
+                _coord('Latitude', lat),
+                _coord('Longitude', lng),
+                _coord('Updated', updated, flex: 2),
+              ],
+            ),
         ],
       ),
     );
   }
+
+  Widget _coord(String label, String? value, {int flex = 2}) => Expanded(
+        flex: flex,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              label.toUpperCase(),
+              style: const TextStyle(
+                color: _muted,
+                fontSize: 10.5,
+                fontWeight: FontWeight.w800,
+                letterSpacing: 0.9,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              value ?? '--',
+              maxLines: 2,
+              style: const TextStyle(
+                color: _ink,
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ],
+        ),
+      );
 }

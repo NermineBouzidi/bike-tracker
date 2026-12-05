@@ -1,10 +1,10 @@
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../local/ride_db.dart';
 
 /// One live record sent by the firmware (16 bytes, little-endian):
 ///   0  uint32  timestamp (seconds since 1970, UTC)
@@ -28,6 +28,20 @@ class RideRecord {
   final double lng;
   final double speedKmh;
 
+  /// CRC-16/CCITT-FALSE over the first 14 bytes, stored little-endian in the
+  /// last 2 (same as record.c on the board).
+  static bool crcOk(List<int> b) {
+    if (b.length < 16) return false;
+    var crc = 0xFFFF;
+    for (var i = 0; i < 14; i++) {
+      crc ^= (b[i] & 0xFF) << 8;
+      for (var j = 0; j < 8; j++) {
+        crc = (crc & 0x8000) != 0 ? ((crc << 1) ^ 0x1021) & 0xFFFF : (crc << 1) & 0xFFFF;
+      }
+    }
+    return crc == ((b[14] & 0xFF) | ((b[15] & 0xFF) << 8));
+  }
+
   static RideRecord? tryParse(List<int> bytes) {
     if (bytes.length < 14) return null;
     final d = ByteData.sublistView(Uint8List.fromList(bytes));
@@ -43,6 +57,42 @@ class RideRecord {
       speedKmh: speed,
     );
   }
+}
+
+/// How a history download ended.
+enum HistoryStatus {
+  ok,
+  noSd,
+  stopped,
+  badRequest,
+  unsupported,
+  notConnected,
+  busy,
+  timeout,
+}
+
+class HistoryResult {
+  const HistoryResult(
+    this.status, {
+    this.received = 0,
+    this.added = 0,
+    this.expected,
+    this.badOnBike = 0,
+    this.lostFrames = 0,
+    this.badCrc = 0,
+  });
+
+  final HistoryStatus status;
+  final int received; // valid records received
+  final int added; // really new in the local database
+  final int? expected; // count announced by the bike
+  final int badOnBike; // corrupted records the bike skipped
+  final int lostFrames; // gaps in the frame numbers
+  final int badCrc; // records rejected by the app
+
+  /// Something was lost on the way: the user should download again.
+  bool get incomplete =>
+      lostFrames > 0 || (expected != null && expected != received + badCrc);
 }
 
 enum BikeLink { noBike, connecting, connected, disconnected }
@@ -65,6 +115,8 @@ class BikeConnection extends ChangeNotifier {
   // d973f2e1-... live record, d973f2e2-... distance (meters, uint32).
   static const _liveUuid = 'd973f2e1';
   static const _distUuid = 'd973f2e2';
+  static const _ctrlUuid = 'd973f2e3'; // app -> bike commands
+  static const _histUuid = 'd973f2e4'; // bike -> app history frames
   static const _kId = 'bike_id';
   static const _kName = 'bike_name';
 
@@ -84,6 +136,18 @@ class BikeConnection extends ChangeNotifier {
   DateTime? lastArrival; // phone clock, when the last record arrived
   DateTime? _tripStart; // GPS time of the first record of the current trip
   int? distanceM;
+
+  // ---- history download
+  BluetoothCharacteristic? _ctrl;
+  BluetoothCharacteristic? _hist;
+  bool historyActive = false;
+  int historyCount = 0; // records received so far (for the progress)
+  Completer<HistoryResult>? _histDone;
+  Timer? _histTimer;
+  int _histSeq = 0;
+  int _histLost = 0;
+  int _histBadCrc = 0;
+  final List<RideRecord> _histBuf = [];
 
   bool _inited = false;
   bool _busy = false;
@@ -234,23 +298,30 @@ class BikeConnection extends ChangeNotifier {
       if (s == BluetoothConnectionState.disconnected &&
           link == BikeLink.connected) {
         link = BikeLink.disconnected;
+        if (historyActive) {
+          unawaited(_finishHistory(HistoryStatus.notConnected));
+        }
         notifyListeners();
       }
     });
 
     await device.connect(
-  license: License.nonprofit,
-  timeout: const Duration(seconds: 15),
-);
+      license: License.free,
+      timeout: const Duration(seconds: 15),
+    );
     final services = await device.discoverServices();
 
     BluetoothCharacteristic? live;
     BluetoothCharacteristic? dist;
+    BluetoothCharacteristic? ctrl;
+    BluetoothCharacteristic? hist;
     for (final s in services) {
       for (final c in s.characteristics) {
         final id = c.uuid.str128.toLowerCase();
         if (id.startsWith(_liveUuid)) live = c;
         if (id.startsWith(_distUuid)) dist = c;
+        if (id.startsWith(_ctrlUuid)) ctrl = c;
+        if (id.startsWith(_histUuid)) hist = c;
       }
     }
     if (live == null) throw StateError('live characteristic not found');
@@ -264,6 +335,14 @@ class BikeConnection extends ChangeNotifier {
       final distSub = dist.onValueReceived.listen(_onDistance);
       device.cancelWhenDisconnected(distSub);
       await dist.setNotifyValue(true);
+    }
+
+    _ctrl = ctrl;
+    _hist = hist;
+    if (hist != null) {
+      final histSub = hist.onValueReceived.listen(_onHist);
+      device.cancelWhenDisconnected(histSub);
+      await hist.setNotifyValue(true);
     }
 
     _tripStart = null; // a new connection = a new trip
@@ -282,6 +361,16 @@ class BikeConnection extends ChangeNotifier {
     last = r;
     lastArrival = DateTime.now();
     notifyListeners();
+
+    // Keep every point: the Trips tab reads them from the local database.
+    unawaited(RideDb.instance
+        .addPoint(
+          ts: r.time.millisecondsSinceEpoch ~/ 1000,
+          lat: r.lat,
+          lng: r.lng,
+          speedKmh: r.speedKmh,
+        )
+        .catchError((_) {}));
   }
 
   void _onDistance(List<int> bytes) {
@@ -294,48 +383,159 @@ class BikeConnection extends ChangeNotifier {
     notifyListeners();
   }
 
+
+  // --------------------------------------------------------------- history
+
+  /// Asks the bike for every record between [from] and [to] (both included)
+  /// and stores them in the local database. Completes when the bike says it
+  /// is done, when [stopHistory] is used, or after 12 s of silence.
+  Future<HistoryResult> downloadHistory(DateTime from, DateTime to) async {
+    if (historyActive) return const HistoryResult(HistoryStatus.busy);
+    if (link != BikeLink.connected) {
+      return const HistoryResult(HistoryStatus.notConnected);
+    }
+    if (_ctrl == null || _hist == null) {
+      return const HistoryResult(HistoryStatus.unsupported);
+    }
+    final f = from.millisecondsSinceEpoch ~/ 1000;
+    final t = to.millisecondsSinceEpoch ~/ 1000;
+    if (t < f) return const HistoryResult(HistoryStatus.badRequest);
+
+    historyActive = true;
+    historyCount = 0;
+    _histSeq = 0;
+    _histLost = 0;
+    _histBadCrc = 0;
+    _histBuf.clear();
+    final done = _histDone = Completer<HistoryResult>();
+    _armHistTimer();
+    notifyListeners();
+
+    // [0x01][from u32 LE][to u32 LE]
+    final cmd = ByteData(9)
+      ..setUint8(0, 0x01)
+      ..setUint32(1, f, Endian.little)
+      ..setUint32(5, t, Endian.little);
+    try {
+      await _ctrl!.write(cmd.buffer.asUint8List());
+    } catch (_) {
+      await _finishHistory(HistoryStatus.notConnected);
+    }
+    return done.future;
+  }
+
+  /// Sets the distance counter on the bike back to zero.
+  Future<bool> resetDistance() async {
+    if (link != BikeLink.connected || _ctrl == null) return false;
+    try {
+      await _ctrl!.write([0x03]);
+      distanceM = 0;
+      notifyListeners();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Cancels a download in progress (the bike answers with a "stopped" end).
+  Future<void> stopHistory() async {
+    if (!historyActive) return;
+    try {
+      await _ctrl?.write([0x02]);
+    } catch (_) {
+      await _finishHistory(HistoryStatus.notConnected);
+    }
+  }
+
+  void _armHistTimer() {
+    _histTimer?.cancel();
+    _histTimer = Timer(const Duration(seconds: 12), () {
+      unawaited(_finishHistory(HistoryStatus.timeout));
+    });
+  }
+
+  void _onHist(List<int> b) {
+    if (!historyActive || b.length < 2) return;
+    _armHistTimer();
+
+    // Frame numbers go 0,1,2... (wrapping at 256): a gap = a lost frame.
+    final seq = b[1];
+    if (seq != _histSeq) _histLost += (seq - _histSeq) & 0xFF;
+    _histSeq = (seq + 1) & 0xFF;
+
+    if (b[0] == 0x10 && b.length >= 18) {
+      final rec = b.sublist(2, 18);
+      if (!RideRecord.crcOk(rec)) {
+        _histBadCrc++;
+        return;
+      }
+      final r = RideRecord.tryParse(rec);
+      if (r != null) {
+        _histBuf.add(r);
+        historyCount++;
+        if (historyCount % 20 == 0) notifyListeners();
+      }
+    } else if (b[0] == 0x11 && b.length >= 8) {
+      final count = b[2] | (b[3] << 8) | (b[4] << 16) | (b[5] << 24);
+      final status = switch (b[6]) {
+        0 => HistoryStatus.ok,
+        1 => HistoryStatus.noSd,
+        2 => HistoryStatus.stopped,
+        _ => HistoryStatus.badRequest,
+      };
+      unawaited(_finishHistory(status, expected: count, bad: b[7]));
+    }
+  }
+
+  Future<void> _finishHistory(HistoryStatus status,
+      {int? expected, int bad = 0}) async {
+    if (!historyActive) return;
+    historyActive = false; // blocks a second finish while saving
+    _histTimer?.cancel();
+
+    final buf = List<RideRecord>.of(_histBuf);
+    _histBuf.clear();
+    var added = 0;
+    try {
+      added = await RideDb.instance.addPoints([
+        for (final r in buf)
+          (
+            ts: r.time.millisecondsSinceEpoch ~/ 1000,
+            lat: r.lat,
+            lng: r.lng,
+            speedKmh: r.speedKmh,
+          ),
+      ]);
+    } catch (_) {}
+
+    final result = HistoryResult(
+      status,
+      received: buf.length,
+      added: added,
+      expected: expected,
+      badOnBike: bad,
+      lostFrames: _histLost,
+      badCrc: _histBadCrc,
+    );
+    final c = _histDone;
+    _histDone = null;
+    notifyListeners();
+    if (c != null && !c.isCompleted) c.complete(result);
+  }
+
   // --------------------------------------------------------------- pairing
 
   /// For the pair screen: scan for nearby trackers, then read
   /// `FlutterBluePlus.scanResults`.
-    Future<bool> startScan() async {
-    try {
-      debugPrint('BLE: Checking permissions...');
-
-      if (!await ensurePermissions()) {
-        debugPrint('BLE: Permissions denied');
-        return false;
-      }
-
-      final state = FlutterBluePlus.adapterStateNow;
-
-      debugPrint('BLE: Bluetooth state = $state');
-
-      if (state != BluetoothAdapterState.on) {
-        problem = BikeProblem.bluetoothOff;
-        notifyListeners();
-        return false;
-      }
-
-      debugPrint('BLE: Starting 30-second scan...');
-
-      await FlutterBluePlus.startScan(
-        timeout: const Duration(seconds: 30),
-        androidScanMode: AndroidScanMode.lowLatency,
-      );
-
-      debugPrint('BLE: Scan started successfully');
-
-      return true;
-    } catch (e, stackTrace) {
-      error = 'BLE scan error: $e';
-
-      debugPrint('BLE SCAN ERROR: $e');
-      debugPrint('$stackTrace');
-
+  Future<bool> startScan() async {
+    if (!await ensurePermissions()) return false;
+    if (FlutterBluePlus.adapterStateNow != BluetoothAdapterState.on) {
+      problem = BikeProblem.bluetoothOff;
       notifyListeners();
       return false;
     }
+    await FlutterBluePlus.startScan(timeout: const Duration(seconds: 8));
+    return true;
   }
 
   /// For the pair screen: remember this bike and connect to it.
@@ -380,6 +580,8 @@ class BikeConnection extends ChangeNotifier {
     lastArrival = null;
     _tripStart = null;
     distanceM = null;
+    _ctrl = null;
+    _hist = null;
   }
 
   @override

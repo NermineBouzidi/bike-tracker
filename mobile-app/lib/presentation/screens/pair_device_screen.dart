@@ -10,7 +10,6 @@ const Color _ink = Color(0xFF1E2B1C);
 const Color _muted = Color(0xFF6F7D6A);
 const Color _sage = Color(0xFFBFD4AC);
 const Color _accent = Color(0xFFB6E35C);
-const Color _danger = Color(0xFFD64545);
 
 /// Scans for nearby BLE devices and pairs the chosen one.
 /// Pops `true` when the bike is paired and connected.
@@ -34,25 +33,8 @@ class _PairDeviceScreenState extends State<PairDeviceScreen> {
   void initState() {
     super.initState();
     _resultsSub = FlutterBluePlus.scanResults.listen((list) {
-  debugPrint('BLE: ${list.length} devices detected');
-
-  for (final r in list) {
-    debugPrint(
-      'DEVICE: '
-      'Name=${r.advertisementData.advName}, '
-      'PlatformName=${r.device.platformName}, '
-      'ID=${r.device.remoteId}, '
-      'RSSI=${r.rssi}, '
-      'Services=${r.advertisementData.serviceUuids}',
-    );
-  }
-
-  if (mounted) {
-    setState(() => _results = list);
-  }
-}, onError: (e) {
-  debugPrint('BLE RESULTS ERROR: $e');
-});
+      if (mounted) setState(() => _results = list);
+    });
     _scanningSub = FlutterBluePlus.isScanning.listen((s) {
       if (mounted) setState(() => _scanning = s);
     });

@@ -31,7 +31,7 @@
         android:maxSdkVersion="30" />
 
     <application
-        android:label="bike_tracker"
+        android:label="Bike Tracker"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
 

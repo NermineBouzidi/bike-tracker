@@ -41,12 +41,14 @@ class _TripsScreenState extends State<TripsScreen>
       if (mounted) setState(() => _prefs = p);
     });
     _db.revision.addListener(_load); // new points / deleted trips
+    BikeConnection.instance.addListener(_onBike);
     _load();
   }
 
   @override
   void dispose() {
     _db.revision.removeListener(_load);
+    BikeConnection.instance.removeListener(_onBike);
     _intro.dispose();
     super.dispose();
   }
@@ -109,13 +111,63 @@ class _TripsScreenState extends State<TripsScreen>
     _load();
   }
 
-  // The firmware part (history on the SD card) is not delivered yet.
-  void _downloadFromBike() {
-    if (BikeConnection.instance.link != BikeLink.connected) {
-      _toast('Connect your bike first.');
-    } else {
-      _toast('History download is not available in the firmware yet.');
+  void _onBike() {
+    if (mounted) setState(() {}); // download progress
+  }
+
+  String _message(HistoryResult r) {
+    final n = r.received;
+    switch (r.status) {
+      case HistoryStatus.ok:
+        if (n == 0) return 'No records on the bike for these dates.';
+        if (r.incomplete) {
+          return 'Downloaded $n points, but some data was lost. Try again.';
+        }
+        return r.added == 0
+            ? 'Downloaded $n points (you already had them).'
+            : 'Downloaded $n points (${r.added} new).';
+      case HistoryStatus.noSd:
+        return 'No SD card found in the bike.';
+      case HistoryStatus.stopped:
+        return 'Stopped. $n points saved.';
+      case HistoryStatus.badRequest:
+        return 'The bike did not accept this request.';
+      case HistoryStatus.unsupported:
+        return 'This bike does not support history download.';
+      case HistoryStatus.notConnected:
+        return n > 0
+            ? 'Connection lost. $n points saved.'
+            : 'Connect your bike first.';
+      case HistoryStatus.busy:
+        return 'A download is already running.';
+      case HistoryStatus.timeout:
+        return 'The bike stopped answering. $n points saved.';
     }
+  }
+
+  Future<void> _downloadFromBike() async {
+    final c = BikeConnection.instance;
+    if (c.historyActive) {
+      await c.stopHistory();
+      return;
+    }
+    if (c.link != BikeLink.connected) {
+      _toast('Connect your bike first.');
+      return;
+    }
+    // Whole days, in the phone's time zone (the bike stores UTC seconds).
+    final from = _from == null
+        ? DateTime.fromMillisecondsSinceEpoch(1600000000 * 1000)
+        : DateTime(_from!.year, _from!.month, _from!.day);
+    final to = _to == null
+        ? DateTime.now().add(const Duration(days: 1))
+        : DateTime(_to!.year, _to!.month, _to!.day + 1)
+            .subtract(const Duration(seconds: 1));
+
+    final r = await c.downloadHistory(from, to);
+    if (!mounted) return;
+    _load();
+    _toast(_message(r));
   }
 
   Future<void> _open(Trip t) async {
@@ -251,12 +303,22 @@ class _TripsScreenState extends State<TripsScreen>
                           textStyle: const TextStyle(
                               fontSize: 15.5, fontWeight: FontWeight.w700),
                         ),
-                        child: const Row(
+                        child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Icon(Icons.download_rounded, size: 20),
-                            SizedBox(width: 8),
-                            Text('Download from bike'),
+                            if (BikeConnection.instance.historyActive)
+                              const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                    strokeWidth: 2.2, color: _accent),
+                              )
+                            else
+                              const Icon(Icons.download_rounded, size: 20),
+                            const SizedBox(width: 10),
+                            Text(BikeConnection.instance.historyActive
+                                ? 'Stop  ·  ${BikeConnection.instance.historyCount} points'
+                                : 'Download from bike'),
                           ],
                         ),
                       ),
